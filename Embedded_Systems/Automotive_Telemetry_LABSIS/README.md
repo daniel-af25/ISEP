@@ -72,6 +72,13 @@ A montagem evoluiu da *breadboard* de validação inicial (novembro) para uma **
   </tr>
 </table>
 
+<p align="center">
+  <a href="./docs/demo_irl.mp4">
+    <img src="./docs/demo_irl.gif" alt="Demonstração em estrada — habitáculo e painel em tempo real" width="600" />
+  </a><br />
+  <sub>Ensaio real em estrada (~78 km/h) com transição para o painel de telemetria ao vivo — <a href="./docs/demo_irl.mp4">abrir vídeo MP4 (30 fps)</a></sub>
+</p>
+
 ---
 
 ## 3. Backend Node-RED & Dashboard em Tempo Real
@@ -128,8 +135,8 @@ Ficheiros em [`database/`](./database/):
     <td align="center"><img src="./docs/email_debrief.png" alt="Email de Debrief" width="400" /><br /><sub>Resumo da viagem enviado automaticamente por email</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="./docs/debrief_page1.png" alt="Debrief PDF Página 1" width="400" /><br /><sub>Relatório PDF — Página 1 (KPIs, G-G e 5 Pilares)</sub></td>
-    <td align="center"><img src="./docs/debrief_page2.png" alt="Debrief PDF Página 2" width="400" /><br /><sub>Relatório PDF — Página 2 (Trajetória GPS e Black Box)</sub></td>
+    <td align="center"><img src="./docs/debrief_page1.jpg" alt="Debrief PDF Página 1" width="400" /><br /><sub>Relatório PDF v2.3 — Página 1 (132 km/h, 1306 lux, G-G, 5 Pilares e Margem de Erro)</sub></td>
+    <td align="center"><img src="./docs/debrief_page2.jpg" alt="Debrief PDF Página 2" width="400" /><br /><sub>Relatório PDF v2.3 — Página 2 (Trajetória GPS Porto–Santa Maria da Feira e Black Box)</sub></td>
   </tr>
 </table>
 
@@ -164,8 +171,10 @@ Automotive_Telemetry_LABSIS/
 │   ├── dashboard_catalog.png
 │   ├── dashboard_live.png
 │   ├── db_schema.png
-│   ├── debrief_page1.png
-│   ├── debrief_page2.png
+│   ├── debrief_page1.jpg
+│   ├── debrief_page2.jpg
+│   ├── demo_irl.gif
+│   ├── demo_irl.mp4
 │   ├── diagrama_blocos.png
 │   ├── email_acidente.png
 │   ├── email_debrief.png

@@ -83,8 +83,10 @@ CREATE TABLE IF NOT EXISTS telemetry_points (
     accelZ     REAL,
     gyroX      REAL,
     gyroY      REAL,
-    gyroZ      REAL
+    gyroZ      REAL,
+    lux        REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_points(session_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_catalog_make_model ON car_catalog(make, model);
+CREATE INDEX IF NOT EXISTS idx_catalog_lookup ON car_catalog(make, serie, year_start);

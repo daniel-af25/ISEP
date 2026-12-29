@@ -8,11 +8,13 @@
   <img src="https://img.shields.io/badge/SQLite-25%2C374%20Vehicles-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" />
 </p>
 
-Sistema embebido *end-to-end* de aquisição, controlo térmico autónomo, transmissão sem fios (MQTT) e visualização em tempo real de parâmetros cinemáticos, geográficos e térmicos de um veículo, desenvolvido no âmbito da unidade curricular de **Laboratório de Sistemas (LABSIS)** da Licenciatura em Engenharia Eletrotécnica e de Computadores (**LEEC — ISEP**).
+Sistema embebido *end-to-end* de aquisição, controlo térmico autónomo, transmissão sem fios (MQTT) e visualização em tempo real de parâmetros cinemáticos, geográficos, térmicos e de luminosidade de um veículo, desenvolvido no âmbito da unidade curricular de **Laboratório de Sistemas (LABSIS)** da Licenciatura em Engenharia Eletrotécnica e de Computadores (**LEEC — ISEP**).
 
 * **Autores:** Daniel Afonso (1240570) · Marcel da Silva (1240575)
+* **Fluxos Node-RED:** [LABSIS-node-red-JSON](https://github.com/daniel-af25/LABSIS-node-red-JSON)
+* **Simulador 2D/3D (Extra):** [telemetry-sim](https://github.com/daniel-af25/telemetry-sim) · [App Web](https://daniel-af25.github.io/telemetry-sim/)
 * **Documentação Original:** [Especificação do Projeto (PDF)](./docs/Especificacao_Telemetria_Automovel.pdf)
-* **Estado Atual:** Firmware, comunicação sem fios, painel OLED, dashboard Node-RED, base de dados, alertas de acidente e geração automática de relatórios PDF **100% implementados** *(em curso: PCB dedicada e caixa impressa em 3D)*.
+* **Estado Atual:** **Concluído e validado em estrada** — firmware v15, ponte ESP8266 com OTA, OLED, dashboard Node-RED, debrief PDF/CSV v2.3, PCB V3 e caixa impressa em 3D (5 viagens reais / ~104 km).
 
 ---
 
@@ -26,49 +28,60 @@ O sistema divide-se em 4 blocos funcionais — da aquisição de sensores em *ba
 
 ---
 
-## 1. Firmware ATmega328P (`bare-metal` C @ 16 MHz)
+## 1. Firmware ATmega328P v15 (`bare-metal` C @ 16 MHz)
 
-Código-fonte: [`firmware/atmega328p/atmega328.c`](./firmware/atmega328p/atmega328.c)
+Código-fonte completo (versão 15 utilizada nos ensaios): [`src/main.c`](./firmware/atmega328p/src/main.c) · lógica pura testável: [`include/telemetry_logic.h`](./firmware/atmega328p/include/telemetry_logic.h) · testes unitários: [`test/test_logic/test_logic.c`](./firmware/atmega328p/test/test_logic/test_logic.c)
 
 Programado diretamente sobre os registos do microcontrolador (sem bibliotecas de abstração Arduino):
 
-* **Amostragem & Filtragem (5 Hz):** IMU **MPU6050** (I2C, ±8 g / ±1000 °/s, DLPF 20 Hz) amostrada a cada **5 ms** com média de **40 amostras** → 1 pacote JSON a cada **200 ms**.
-* **GPS NEO-6M (UBX Binário):** configurado automaticamente no arranque via comandos binários UBX guardados em Flash (`PROGMEM`) para **5 Hz**, modo dinâmico **Automotive**, 115200 bps e apenas trama `RMC` ativa (reduz *burst* de >400 B para ~70 B).
-* **Arquitetura Não-Bloqueante (3 ISRs):**
-  * `TIMER0_COMPA_vect` — base de tempo exata de 1 ms + LED de estado a 1 Hz;
-  * `USART_RX_vect` — receção GPS em *ring buffer* de 256 B;
-  * `USART_UDRE_vect` — envio assíncrono do JSON (até 384 B) sem bloquear o ciclo de 5 Hz.
-* **Gestão de Memória & Robustez:** strings e comandos UBX em `PROGMEM` (poupando os 2 KB de SRAM), aritmética 100% inteira no ciclo crítico, *timeout* no barramento I2C (TWI) contra vibrações/fios soltos e validação de *checksum* XOR NMEA.
-* **Controlo Térmico Autónomo (Timer1 · Fast PWM 10 bits em `PB2`):** ventoinha de 5 V DC acionada via driver MOSFET + díodo *flyback*, com histerese (liga a ≥ 20 °C, desliga < 19 °C), pulso de arranque (*kick-start*) de 200 ms a 100% e **11 patamares** de velocidade até 40 °C.
-* **Gestão de ADC (`AREF`):** máquina de estados alterna entre referência interna de **1,1 V** (sensor térmico **LM35Z**, máxima resolução) e **5 V** (leitura da bateria em `ADC1` a cada 5 s), com **160 ms de estabilização** + leituras *dummy*.
-* **Relógio Local (Portugal):** conversão direta de UTC (GPS) para `YYYY-MM-DD HH:MM:SS.mmm` com mudança automática de horário de verão/inverno (WET/WEST).
+* **Amostragem & Filtragem (5 Hz):** IMU **MPU6050** (I²C 400 kHz, ±8 g / ±1000 °/s, DLPF 20 Hz) amostrada a cada **5 ms** com média de ~40 amostras → 1 pacote JSON a cada **200 ms**.
+* **Luminosidade (BH1750):** leitura digital I²C (endereço `0x23`) a cada **200 ms**, reportada no campo `lux` (omitido se o sensor estiver ausente).
+* **GPS NEO-6M (UBX Binário):** configurado no arranque em `PROGMEM` para **5 Hz**, modo dinâmico **Automotive**, 115200 bps e apenas trama `RMC` ativa (reduz *burst* de >400 B para ~70 B). Inclui envio *bit-banged* exato a 115108 bps para reconfiguração de um GPS já a 115200 bps.
+* **Arquitetura Não-Bloqueante (3 ISRs):** `TIMER0_COMPA_vect` (base de tempo de 1 ms + LED de estado a 1 Hz), `USART_RX_vect` (*ring buffer* de 256 B) e `USART_UDRE_vect` (envio assíncrono do JSON até 368 caracteres).
+* **Robustez & Recuperação Automática:** *Watchdog* de 2 s, recuperação do barramento I²C preso, verificação periódica dos registos do MPU6050 e recuperação automática do GPS se perder alimentação em andamento (com pausa controlada de 1,1 s).
+* **Controlo Térmico & Botão de Viagem:** ventoinha de 5 V DC via MOSFET + díodo *flyback* (Timer1 Fast PWM 10 bits em `PB2`, histerese 19/20 °C, *kick-start* de 200 ms a 100%); botão físico em `D8` (toque breve inicia gravação, pressão de 2 s termina).
+* **ADC (`AREF`) & Relógio:** alternância entre referência interna de **1,1 V** (**LM35Z**) e **5 V** (bateria em `ADC1`), com 160 ms de estabilização; conversão UTC → hora local de Portugal (WET/WEST).
+* **Testes Unitários em PC:** validação automática de checksum NMEA, conversão nós → km/h, `lux`, cadência de envio (100–250 ms), recuperação do GPS e pior caso do JSON (368 B < limite MQTT de 481 B).
 
 ---
 
 ## 2. Ponte Wi-Fi ESP8266 & Painel OLED
 
-Código-fonte: [`firmware/esp8266/esp8266.cpp`](./firmware/esp8266/esp8266.cpp)
+Código-fonte: [`firmware/esp8266/src/main.cpp`](./firmware/esp8266/src/main.cpp) · [`platformio.ini`](./firmware/esp8266/platformio.ini)
 
-* **Ponte UART → MQTT (`5 Hz` sem perdas):** `Serial.setRxBufferSize(1024)`, `TCP_NODELAY` (sem atraso Nagle) e *parsing zero-heap* (`strstr`) sobre buffer estático de 512 B. Publica em `isep/labsis/telemetry_01`.
-* **Resiliência & WiFiManager:** se não ligar ao Wi-Fi em 20 s ou após 10 falhas de broker, abre automaticamente o *Captive Portal* **`ESP-Telemetry-Setup`** (`192.168.4.1`) para configurar SSID, password e IP/porta do Broker MQTT (persistidos em EEPROM).
-* **Diagnóstico MQTT:** *Last Will and Testament* (`ONLINE` / `OFFLINE` automático em `isep/labsis/debug_01`) + *heartbeat* a cada 10 s com RSSI e contagem de linhas recebidas.
-* **Display OLED 128×64 (I2C Fast Mode 400 kHz, ~6 ms/frame):** mostra em tempo real estado Wi-Fi + 4 barras RSSI, estado do Broker (`M:OK` / `M:E#`), ícone de bateria, estado GPS (`FIXED GPS` / `Searching GPS`), temperatura e velocidade.
+* **Ponte UART → MQTT (`5 Hz`):** `Serial.setRxBufferSize(1024)`, buffer MQTT de **512 B**, `TCP_NODELAY` e *parsing zero-heap* (`strstr`). Publica em `isep/labsis/telemetry_01` e recebe `isep/labsis/rec_status` (confirmação real de `REC ON/OFF` pelo servidor).
+* **Resiliência & WiFiManager:** *Captive Portal* **`ESP-Telemetry-Setup`** (`192.168.4.1`) com persistência em EEPROM, *Last Will* (`ONLINE`/`OFFLINE`), *heartbeat* de 10 s em `debug_01` e aviso `NO DATA` no OLED após 3 s sem tramas.
+* **Atualização sem Fios (OTA):** suporte duplo via **PlatformIO** (`espota`, com barra de progresso no OLED) e navegador (`http://<IP>/update`, mDNS `esp-telemetry.local`), protegido por palavra-passe.
+* **Display OLED 128×64 (I²C 400 kHz):** estado Wi-Fi + RSSI, estado MQTT (`M:OK` / `M:E#`), bateria, estado GPS, `REC ON/OFF`, temperatura e velocidade.
 
 <p align="center">
-  <img src="./docs/oled_panel.png" alt="Painel OLED em tempo real" width="320" />
+  <img src="./docs/oled_panel.jpg" alt="Painel OLED em tempo real na PCB V3" width="340" />
 </p>
+
+---
+
+## Hardware: Breadboard → PCB V3 & Caixa 3D
+
+A montagem evoluiu da *breadboard* de validação inicial (novembro) para uma **PCB V3** de duas camadas (116 × 82 mm, plano de massa, módulos em *headers*) alimentada por *powerbank* interna de 5 V e alojada numa **caixa impressa em 3D** de dois pisos.
+
+<table>
+  <tr>
+    <td align="center"><img src="./docs/breadboard.jpg" alt="Montagem em breadboard" width="300" /><br /><sub>Montagem inicial em breadboard</sub></td>
+    <td align="center"><img src="./docs/pcb_v3.jpg" alt="PCB V3 completa" width="300" /><br /><sub>PCB V3 completa em funcionamento</sub></td>
+    <td align="center"><img src="./docs/caixa_3d.jpg" alt="Modelo 3D da caixa" width="300" /><br /><sub>Modelo 3D da caixa (dois pisos)</sub></td>
+  </tr>
+</table>
 
 ---
 
 ## 3. Backend Node-RED & Dashboard em Tempo Real
 
-Fluxos exportados: [`nodered/flows.json`](./nodered/flows.json)
+Fluxos exportados: [`nodered/flows.json`](./nodered/flows.json) *(ver também [LABSIS-node-red-JSON](https://github.com/daniel-af25/LABSIS-node-red-JSON))*
 
-Organizado em **8 grupos de fluxos**: inicialização da BD, tema *Cyber Cockpit*, telemetria e dinâmica em tempo real, alarmes de segurança, navegação GPS, perfis de condutor/veículo, gravação de sessões e geração automática de relatórios PDF por email.
+Organizado em **8 grupos de fluxos**: inicialização da BD, tema *Cyber Cockpit*, telemetria e dinâmica em tempo real, alarmes de segurança, navegação GPS, perfis de condutor/veículo, gravação de sessões (incluindo `lux`) e geração automática de relatórios PDF por email.
 
-* **Dashboard em Tempo Real:** mapa Leaflet/Worldmap com *Auto-Follow*, velocímetro, temperatura, *Yaw Rate*, forças G nos 3 eixos (`X/Y/Z`) e gráfico de ondas G.
-* **Dinâmica & Filtragem:** cálculo do raio de curva (`R = v / ω`), classificação de manobras (travagem brusca, aceleração forte, G lateral elevado, lombas) e filtro de saltos Doppler do GPS cruzado com a aceleração da IMU.
-* **Gestão de Frota:** seleção de condutor, massa de ocupantes/carga e catálogo pesquisável de **25 374 modelos** automóveis.
+* **Dashboard & Dinâmica:** mapa Leaflet/Worldmap com *Auto-Follow*, velocímetro, temperatura, luminosidade, *Yaw Rate*, forças G (`X/Y/Z`), raio de curva (`R = v / ω`) e filtro de saltos Doppler.
+* **Catálogo vs. Frota Ativa:** a tabela `car_catalog` (**25 374 automóveis**) só é consultada sob pedido em cascata ao adicionar um novo veículo; em operação a 5 Hz é usada apenas a tabela leve `vehicles`.
 
 <p align="center">
   <img src="./docs/dashboard_live.png" alt="Dashboard Node-RED em Tempo Real" width="820" />
@@ -90,10 +103,10 @@ Organizado em **8 grupos de fluxos**: inicialização da BD, tema *Cyber Cockpit
 
 ## 4. Base de Dados Relacional (SQLite)
 
-Ficheiros incluídos em [`database/`](./database/):
+Ficheiros em [`database/`](./database/):
 
-* [`database/schema.sql`](./database/schema.sql) — script DDL para criar as 5 tabelas e respetivos índices de raiz.
-* [`database/labsis_telemetry_seed.db`](./database/labsis_telemetry_seed.db) — base de dados SQLite pronta a utilizar (**6,9 MB**), já populada com o catálogo completo de **25 374 veículos** (`car_catalog`) e **sem quaisquer dados pessoais ou registos de viagens**.
+* [`database/schema.sql`](./database/schema.sql) — script DDL das 5 tabelas (incluindo coluna `lux` e índice `idx_catalog_lookup`).
+* [`database/labsis_telemetry_seed.db`](./database/labsis_telemetry_seed.db) — BD pronta a usar (**6,9 MB**) com o catálogo de **25 374 veículos** e sem dados pessoais ou viagens.
 
 <p align="center">
   <img src="./docs/db_schema.png" alt="Modelo Relacional SQLite" width="820" />
@@ -101,15 +114,13 @@ Ficheiros incluídos em [`database/`](./database/):
 
 ---
 
-## 5. Funcionalidades Extra (Segurança, Motor de Debrief PDF & CSV)
+## 5. Segurança, Motor de Debrief PDF & CSV (v2.3.0)
 
-* **Deteção de Acidentes:** dispara em impactos `≥ 3,5 G` ou capotamento (rotação `> 120 °/s` ou inversão em movimento), enviando alertas imediatos por **Email (SMTP)** e **Telegram** com coordenadas e link direto para o Google Maps (*cooldown* de 60 s).
-* **Motor de Debrief PDF & Exportação CSV ([`nodered/generate_trip_debrief.js`](./nodered/generate_trip_debrief.js), v2.2.0):** script **Node.js** sem dependências externas (`node:sqlite` nativo), invocado automaticamente pelo Node-RED no fim de cada viagem (*Stop Recording*):
-  * **Processamento de Sinal:** tara estacionária 3D (*bias* de acelerómetro e giroscópio), compensação contínua da inclinação da estrada (*gap-aware road-grade tracking*) e integração de distância GPS com filtragem de saltos.
-  * **Círculo de Atrito de Kamm Assimétrico:** calcula dinamicamente os limites em 3 eixos (`+Y` aceleração, `-Y` travagem, `±X` lateral) com base no catálogo do veículo (potência, binário, 0–100 km/h, tração, largura/raio de pneu, segmento/carroçaria) e massa operacional real (carro + ocupantes).
-  * **Auditoria & 5 Pilares:** deteção e *clustering* temporal (1,0 s) de violações de Kamm, impactos verticais e escorregamento cinemático (*oversteer/understeer*), com normalização distância/duração e proteção contra sessões curtas (`< 1500 amostras` ou `< 2 min` em movimento).
-  * **Geração de PDF (*Edge Headless*):** compõe o relatório A4 com diagrama G-G SVG, mapa 2D real com *tiles* OpenStreetMap e *reverse geocoding* Nominatim (*rate-limit* 1,1 s + cache persistente em disco), enviado automaticamente por email ao condutor.
-  * **Exportação CSV para o Simulador:** gera automaticamente `session_<id>_telemetry.csv` (RFC 4180, 33 colunas com cinemática, massas e limites de Kamm) pronto a importar no [`telemetry-sim`](https://github.com/daniel-af25/telemetry-sim).
+* **Deteção de Acidentes:** dispara em impactos `≥ 3,5 G` ou capotamento (`≥ 120 °/s` ou veículo invertido), enviando alertas por **Email (SMTP)** e **Telegram** com link para o Google Maps (*cooldown* de 60 s).
+* **Motor de Debrief ([`nodered/generate_trip_debrief.js`](./nodered/generate_trip_debrief.js) + [`nodered/telemetry-core.cjs`](./nodered/telemetry-core.cjs)):** partilha o mesmo núcleo de cálculo com o simulador:
+  * Tara estacionária 3D, compensação de inclinação da estrada e **círculo de atrito de Kamm assimétrico** por modelo e carga real.
+  * Auditoria de 7 categorias de incidentes, 5 pilares de condução e **margem de erro por simulação Monte Carlo (400×, intervalo de 90 %)**.
+  * Geração de PDF A4 (mapa OpenStreetMap + diagrama G-G + geocodificação inversa) e exportação CSV de 5 Hz (incluindo `lux`) pronta para o `telemetry-sim`.
 
 <table>
   <tr>
@@ -124,21 +135,17 @@ Ficheiros incluídos em [`database/`](./database/):
 
 ---
 
-## Projeto Adjacente — Simulador 2D/3D (`telemetry-sim`)
-
-Em paralelo ao projeto de LABSIS, foi desenvolvido um simulador interativo 100% *client-side* em **TypeScript + MapLibre GL + Three.js** que importa os logs CSV gerados por este sistema, reconstrói a dinâmica das 4 rodas (transferência de carga `ΣFz = m·g`, círculo de Kamm, cenários *What-If*) e reproduz as viagens em 3D a **60 FPS**:
-
-* **Repositório:** [daniel-af25/telemetry-sim](https://github.com/daniel-af25/telemetry-sim)
-
----
-
 ## Como Implementar / Executar
 
-1. **Microcontrolador ATmega328P:** compilar e gravar [`firmware/atmega328p/atmega328.c`](./firmware/atmega328p/atmega328.c) (`F_CPU = 16000000UL`, `avr-gcc` / Microchip Studio).
-2. **ESP8266:** abrir [`firmware/esp8266/esp8266.cpp`](./firmware/esp8266/esp8266.cpp), definir `DEFAULT_SSID`, `DEFAULT_PASSWORD` e `DEFAULT_MQTT_SERVER` (ou configurar em tempo de execução via *Captive Portal* `ESP-Telemetry-Setup`).
-3. **Base de Dados SQLite:** copiar [`database/labsis_telemetry_seed.db`](./database/labsis_telemetry_seed.db) para o servidor local e renomear para `labsis_telemetry.db` *(ou criar uma BD vazia com `sqlite3 labsis_telemetry.db < database/schema.sql`)*.
-4. **Broker & Node-RED:** iniciar o **Mosquitto** (porta `1883`), abrir o **Node-RED** (`http://localhost:1880`), importar [`nodered/flows.json`](./nodered/flows.json), atualizar o caminho da base de dados no nó `sqlitedb` e configurar o *Telegram Chat ID* / SMTP nos nós de alerta.
-5. **Motor de Debrief PDF/CSV (Node.js 22+):** colocar [`nodered/generate_trip_debrief.js`](./nodered/generate_trip_debrief.js) no servidor local e apontar o nó `exec` do grupo 8 para o seu caminho *(suporta configuração via variáveis de ambiente: `LABSIS_DB_PATH`, `LABSIS_REPORTS_DIR`, `LABSIS_CSV_DIR`, `LABSIS_EDGE_PATH` e `LABSIS_GEOCODE_CACHE_PATH`)*.
+1. **ATmega328P (PlatformIO):** na pasta `firmware/atmega328p/`, executar `pio run` (placa `nanoatmega328new`). Para testar a lógica pura no PC:
+   ```powershell
+   gcc -std=c11 -Wall -Wextra -Iinclude test/test_logic/test_logic.c -o test_logic.exe
+   ./test_logic.exe
+   ```
+2. **ESP8266 (PlatformIO):** editar as credenciais em [`firmware/esp8266/src/main.cpp`](./firmware/esp8266/src/main.cpp) (`DEFAULT_SSID`, `DEFAULT_PASSWORD`, `DEFAULT_MQTT_SERVER`, `OTA_PASSWORD`) ou configurar via portal `ESP-Telemetry-Setup`.
+3. **Base de Dados SQLite:** copiar [`database/labsis_telemetry_seed.db`](./database/labsis_telemetry_seed.db) como `labsis_telemetry.db` *(ou criar de raiz com `database/schema.sql`)*.
+4. **Broker & Node-RED:** iniciar **Mosquitto** (porta `1883`), importar [`nodered/flows.json`](./nodered/flows.json) no **Node-RED** (`http://localhost:1880`), ajustar o caminho da BD no nó `sqlitedb` e configurar SMTP/Telegram.
+5. **Motor de Debrief (Node.js 22+):** manter [`nodered/generate_trip_debrief.js`](./nodered/generate_trip_debrief.js) e [`nodered/telemetry-core.cjs`](./nodered/telemetry-core.cjs) na mesma pasta *(variáveis opcionais: `LABSIS_DB_PATH`, `LABSIS_REPORTS_DIR`, `LABSIS_CSV_DIR`, `LABSIS_EDGE_PATH` e `LABSIS_GEOCODE_CACHE_PATH`)*.
 
 ---
 
@@ -149,9 +156,11 @@ Automotive_Telemetry_LABSIS/
 ├── README.md
 ├── database/
 │   ├── labsis_telemetry_seed.db     # SQLite pronta a usar (esquema + 25 374 veículos)
-│   └── schema.sql                   # DDL das 5 tabelas e índices
+│   └── schema.sql                   # DDL das 5 tabelas e índices (inclui lux)
 ├── docs/
 │   ├── Especificacao_Telemetria_Automovel.pdf
+│   ├── breadboard.jpg
+│   ├── caixa_3d.jpg
 │   ├── dashboard_catalog.png
 │   ├── dashboard_live.png
 │   ├── db_schema.png
@@ -161,13 +170,20 @@ Automotive_Telemetry_LABSIS/
 │   ├── email_acidente.png
 │   ├── email_debrief.png
 │   ├── nodered_flows.png
-│   └── oled_panel.png
+│   ├── oled_panel.jpg
+│   └── pcb_v3.jpg
 ├── firmware/
-│   ├── atmega328p/
-│   │   └── atmega328.c              # Firmware bare-metal C (ATmega328P @ 16 MHz)
-│   └── esp8266/
-│       └── esp8266.cpp              # Ponte UART→MQTT + WiFiManager + OLED 128×64
+│   ├── atmega328p/                  # Firmware v15 completo (PlatformIO + testes PC)
+│   │   ├── README.md
+│   │   ├── platformio.ini
+│   │   ├── include/telemetry_logic.h
+│   │   ├── src/main.c
+│   │   └── test/test_logic/test_logic.c
+│   └── esp8266/                     # Ponte UART→MQTT + OLED + OTA (PlatformIO)
+│       ├── platformio.ini
+│       └── src/main.cpp
 └── nodered/
     ├── flows.json                   # Fluxos completos do dashboard e backend
-    └── generate_trip_debrief.js     # Motor Node.js v2.2 de debrief PDF + exportação CSV
+    ├── generate_trip_debrief.js     # Motor Node.js v2.3.0 de debrief PDF + CSV
+    └── telemetry-core.cjs           # Núcleo de física e pontuação partilhado
 ```

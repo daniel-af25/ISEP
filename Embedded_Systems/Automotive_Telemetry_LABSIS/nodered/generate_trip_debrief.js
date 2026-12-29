@@ -1,14 +1,18 @@
 /**
- * LABSIS TELEMETRY v2.2 - EXECUTIVE DRIVER TRIP DEBRIEF & SIMULATOR CSV ENGINE
- * Architecture v2.2.0:
+ * LABSIS TELEMETRY v2.3 - EXECUTIVE DRIVER TRIP DEBRIEF & SIMULATOR CSV ENGINE
+ * Architecture v2.3.0:
+ * - Score, incidents, limits and quality notes come from telemetry-core.cjs, the calculations of telemetry-sim
  * - Configurable paths & zero module-load side-effects (pure functions exported for node:test)
  * - 3D Initial Stationary Tare (Accel + Gyro Bias) & Gap-Aware Road-Grade Tracking
  * - Continuous Asymmetric Kamm Friction Circle with Tire-Width, Segment & Payload Adaptation
- * - Explicit Category Mapping (zero multi-pillar double counting) & Excess-Ratio Tie-Breaking
- * - Temporal Clustering (1.0s accumulated dt debounce, gap-safe)
+ * - No score when the sensor data cannot support one; the PDF and the CSV are made in any case
  * - Resilient OSM Tile Fetching (timeouts + concurrency limit) & Nominatim 1.1s Rate-Limited Disk Cache
  * - Secure Execution (sessionId validation, execFileSync, full HTML escaping, fresh PDF check)
- * - Simulator-Ready RFC 4180 CSV Export (no temp/hum/incident_reason; includes full weights & kinematics)
+ * - Simulator-Ready RFC 4180 CSV Export (33 fixed columns, newer ones only after them)
+ *
+ * Usage:
+ *   node generate_trip_debrief.js TRIP_ID             the PDF and the CSV of a trip
+ *   node generate_trip_debrief.js --limits BASE64     the limits of a car, for the live dashboard
  */
 
 const fs = require('fs');
@@ -18,14 +22,58 @@ const https = require('https');
 const { spawn } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 
-const ALGORITHM_VERSION = '2.2.0';
+const ALGORITHM_VERSION = '2.3.0';
 const GRAVITY_MS2 = 9.80665;
+/** Addresses are looked up one per second. After this time the rest are shown as coordinates. */
+const GEOCODE_BUDGET_MS = 20000;
 
-const getDbPath = () => process.env.LABSIS_DB_PATH || 'C:/Users/danie/labsis_telemetry/labsis_telemetry.db';
-const getReportsDir = () => process.env.LABSIS_REPORTS_DIR || 'C:/Users/danie/labsis_telemetry/reports';
-const getCsvDir = () => process.env.LABSIS_CSV_DIR || 'C:/Users/danie/labsis_telemetry/csv';
-const getEdgePath = () => process.env.LABSIS_EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const getGeocodeCachePath = () => process.env.LABSIS_GEOCODE_CACHE_PATH || 'C:/Users/danie/labsis_telemetry/geocode_cache.json';
+const getDbPath = () => process.env.LABSIS_DB_PATH || path.join(__dirname, 'labsis_telemetry.db');
+const getReportsDir = () => process.env.LABSIS_REPORTS_DIR || path.join(__dirname, 'reports');
+const getCsvDir = () => process.env.LABSIS_CSV_DIR || path.join(__dirname, 'csv');
+const getEdgePath = () => {
+    if (process.env.LABSIS_EDGE_PATH) return process.env.LABSIS_EDGE_PATH;
+    const x86 = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+    if (fs.existsSync(x86)) return x86;
+    const x64 = 'C:/Program Files/Microsoft/Edge/Application/msedge.exe';
+    if (fs.existsSync(x64)) return x64;
+    return x86;
+};
+const getGeocodeCachePath = () => process.env.LABSIS_GEOCODE_CACHE_PATH || path.join(__dirname, 'geocode_cache.json');
+
+/**
+ * The calculations of telemetry-sim, packed into one file next to this script. Without it the PDF and
+ * the CSV are still made, but without a score: a second formula would give a second truth.
+ */
+let telemetryCore;
+function loadTelemetryCore() {
+    if (telemetryCore === undefined) {
+        try {
+            const core = require(process.env.LABSIS_CORE_PATH || path.join(__dirname, 'telemetry-core.cjs'));
+            if (typeof core.scoreTrip !== 'function' || typeof core.carLimits !== 'function') {
+                throw new Error('the file is incomplete');
+            }
+            telemetryCore = core;
+        } catch (err) {
+            console.error(`[DEBRIEF] telemetry-core.cjs could not be loaded: ${err.message}`);
+            telemetryCore = null;
+        }
+    }
+    return telemetryCore;
+}
+
+/** Scores the exported CSV. Never throws: without a score, `noScoreReason` says why. */
+function scoreTrip(csvContent, catalog, sampleCount) {
+    const none = { score: null, grade: 'N/A', margin: null, pillars: [], incidents: [], quality: { reasons: [] } };
+    if (sampleCount === 0) return { ...none, noScoreReason: 'the trip has no recorded samples' };
+    const core = loadTelemetryCore();
+    if (!core) return { ...none, noScoreReason: 'the scoring file telemetry-core.cjs is missing or incomplete' };
+    try {
+        return core.scoreTrip(csvContent, catalog);
+    } catch (err) {
+        console.error('[DEBRIEF] The trip could not be scored:', err);
+        return { ...none, noScoreReason: err.message };
+    }
+}
 
 /**
  * Escapes HTML special characters to prevent injection/rendering glitches from DB or network strings.
@@ -725,6 +773,58 @@ function computeDynamicKammLimits(session = {}, vehicleRow = {}, catalog = {}) {
     };
 }
 
+/** The limits of telemetry-sim. The formula above only serves when the shared file is missing. */
+function resolveKammLimits(session = {}, vehicleRow = {}, catalog = {}) {
+    const limits = computeDynamicKammLimits(session, vehicleRow, catalog);
+    const core = loadTelemetryCore();
+    if (!core) return limits;
+    // The same values that the CSV carries, so that the simulator calculates the same limits
+    return {
+        ...limits,
+        ...core.carLimits({
+            curbMassKg: limits.diagnostics.curbMassKg,
+            powerHp: limits.powerHp,
+            payloadKg: limits.diagnostics.payloadKg,
+            catalogRow: catalog
+        })
+    };
+}
+
+/** Finds a car of the garage and its row in the catalog. */
+function loadVehicle(db, name) {
+    let vehicleRow = db.prepare('SELECT * FROM vehicles WHERE name = ?').get(name ?? null);
+    if (!vehicleRow && name) {
+        const tokens = name.trim().split(/\s+/).filter(Boolean);
+        if (tokens.length > 0) {
+            console.warn(`[DEBRIEF] Exact vehicle match failed for "${name}"; falling back to deterministic LIKE lookup.`);
+            const likeClause = tokens.map(() => 'name LIKE ?').join(' AND ');
+            const likeParams = tokens.map(t => `%${t}%`);
+            vehicleRow = db.prepare(`SELECT * FROM vehicles WHERE ${likeClause} ORDER BY LENGTH(name) ASC LIMIT 1`).get(...likeParams);
+        }
+    }
+    vehicleRow = vehicleRow || {};
+    const catalog = vehicleRow.catalog_id
+        ? db.prepare('SELECT * FROM car_catalog WHERE id = ?').get(vehicleRow.catalog_id) || {}
+        : {};
+    return { vehicleRow, catalog };
+}
+
+/** The limits of the selected car for the live warnings of the dashboard. */
+function limitsForDashboard(request) {
+    const db = new DatabaseSync(getDbPath(), { readOnly: true });
+    try {
+        const { vehicleRow, catalog } = loadVehicle(db, request.vehicle);
+        const session = {
+            pilot_weight_kg: request.pilotWeightKg,
+            passenger_weight_kg: request.passengerWeightKg
+        };
+        const { latLimit, accelLimit, brakeLimit } = resolveKammLimits(session, vehicleRow, catalog);
+        return { success: true, vehicle: request.vehicle, latLimit, accelLimit, brakeLimit };
+    } finally {
+        db.close();
+    }
+}
+
 /**
  * Renders the 2-line technical footer for the G-G Acceleration Ellipse card.
  */
@@ -840,67 +940,9 @@ function generateGGDiagramSvg(points, limits = {}) {
     `;
 }
 
-const PILLAR_CATEGORY_MAP = {
-    cornering: ['lateral'],
-    braking: ['braking'],
-    traction: ['slip', 'combined_brake', 'combined_traction'],
-    chassis: ['bump'],
-    powertrain: ['acceleration']
-};
-
-/**
- * Computes 5 Dynamic Skill Pillars using explicit incident categories (1x weight, zero double counting)
- * and distance-weighted attenuation.
- */
-function computeDrivingSkillPillars(points, allIncidents, effectiveDistanceKm = 10.0) {
-    // Reference distance D0 = 10 km (factor = 1.0): 5 km -> ~1.34, 100 km -> ~0.38, 500 km -> ~0.19, 2000 km -> ~0.11.
-    const effDist = Math.max(3.0, effectiveDistanceKm || 10.0);
-    const distFactor = Math.min(1.35, Math.max(0.08, Math.pow(10.0 / effDist, 0.42)));
-
-    const sumByCategories = (cats, weight) => allIncidents
-        .filter(i => cats.includes(i.category))
-        .reduce((acc, i) => acc + (i.points * weight * distFactor), 0);
-
-    const corneringScore = Math.max(20, Math.min(100, Math.round(100 - sumByCategories(PILLAR_CATEGORY_MAP.cornering, 2.5))));
-    const brakingScore = Math.max(20, Math.min(100, Math.round(100 - sumByCategories(PILLAR_CATEGORY_MAP.braking, 2.5))));
-    const slipScore = Math.max(20, Math.min(100, Math.round(100 - sumByCategories(PILLAR_CATEGORY_MAP.traction, 2.2))));
-    const chassisScore = Math.max(20, Math.min(100, Math.round(100 - sumByCategories(PILLAR_CATEGORY_MAP.chassis, 3.5))));
-
-    // Powertrain Sympathy: acceleration incidents + longitudinal drivetrain jerk across valid contiguous pairs
-    let harshShifts = 0;
-    for (let i = 1; i < points.length; i++) {
-        const pCur = points[i];
-        const pPrev = points[i - 1];
-        if (pCur.isGap) continue;
-        const dt = pCur.dt || 0.20;
-        const curLon = pCur.compensatedLonG !== undefined ? pCur.compensatedLonG : (pCur.accelY || 0);
-        const prevLon = pPrev.compensatedLonG !== undefined ? pPrev.compensatedLonG : (pPrev.accelY || 0);
-
-        if ((pCur.speed || 0) > 12.0 && (curLon > -0.10 || prevLon > -0.10)) {
-            const jerk = Math.abs(curLon - prevLon) / dt;
-            if (jerk > 1.75) {
-                harshShifts++;
-            }
-        }
-    }
-    const powertrainLoss = sumByCategories(PILLAR_CATEGORY_MAP.powertrain, 2.5) + Math.min(15, harshShifts * 1.5 * distFactor);
-    const powertrainScore = Math.max(25, Math.min(100, Math.round(100 - powertrainLoss)));
-
-    const getGradeInfo = (score) => {
-        if (score >= 90) return { grade: 'GRADE A', color: '#10b981' };
-        if (score >= 80) return { grade: 'GRADE B', color: '#38bdf8' };
-        if (score >= 70) return { grade: 'GRADE C', color: '#fbbf24' };
-        if (score >= 50) return { grade: 'GRADE D', color: '#f97316' };
-        return { grade: 'GRADE F', color: '#f43f5e' };
-    };
-
-    return [
-        { name: 'CORNERING STABILITY', desc: 'Apex load & lateral G envelope', score: corneringScore, ...getGradeInfo(corneringScore) },
-        { name: 'BRAKING DISCIPLINE', desc: 'Deceleration linearity & lockup avoidance', score: brakingScore, ...getGradeInfo(brakingScore) },
-        { name: 'TRACTION CONTROL', desc: 'Yaw alignment & combined grip saturation', score: slipScore, ...getGradeInfo(slipScore) },
-        { name: 'CHASSIS CARE', desc: 'Vertical shock & curb dampening', score: chassisScore, ...getGradeInfo(chassisScore) },
-        { name: 'POWERTRAIN SYMPATHY', desc: 'Drivetrain smoothness & progressive torque', score: powertrainScore, ...getGradeInfo(powertrainScore) }
-    ];
+/** NaN for an empty cell, which `Number` would turn into 0. */
+function toNumberOrNaN(value) {
+    return value === undefined || value === null || value === '' ? NaN : Number(value);
 }
 
 /**
@@ -939,6 +981,8 @@ function processSignals(rawPoints, opts = {}) {
         const validLat = Number.isFinite(latNum) && Math.abs(latNum) > 0.001 ? latNum : null;
         const validLon = Number.isFinite(lonNum) && Math.abs(lonNum) > 0.001 ? lonNum : null;
 
+        const lux = toNumberOrNaN(p.lux);
+        const speedNum = toNumberOrNaN(p.speed);
         const rawZ = (p.accelZ !== undefined && p.accelZ !== null) ? Number(p.accelZ) : (isSessionMilliG ? 1000.0 : 1.0);
         const timestampMs = parseTimestampMs(p.timestamp);
 
@@ -948,7 +992,11 @@ function processSignals(rawPoints, opts = {}) {
             timestampMs,
             lat: (validLat !== null && validLon !== null) ? validLat : null,
             lon: (validLat !== null && validLon !== null) ? validLon : null,
-            speed: Number(p.speed) || 0,
+            // Without a GPS fix the speed is unknown, which is not the same as standing still
+            speedKnown: Number.isFinite(speedNum),
+            speed: Number.isFinite(speedNum) ? speedNum : 0,
+            // Firmware 12 counts its valid readings. With none, it repeats old values
+            imuValid: !(toNumberOrNaN(p.imuN) === 0),
             accelX: (Number(p.accelX) || 0) / accelScale,
             accelY: (Number(p.accelY) || 0) / accelScale,
             accelZ: (Number.isFinite(rawZ) ? rawZ : (isSessionMilliG ? 1000.0 : 1.0)) / accelScale,
@@ -956,7 +1004,7 @@ function processSignals(rawPoints, opts = {}) {
             gyroY: Number(p.gyroY) || 0,
             gyroZ: Number(p.gyroZ) || 0,
             temp: (p.temp !== undefined && p.temp !== null && p.temp !== '') ? Number(p.temp) : NaN,
-            hum: (p.hum !== undefined && p.hum !== null && p.hum !== '') ? Number(p.hum) : NaN
+            lux: lux >= 0 ? lux : NaN
         };
     });
 
@@ -967,7 +1015,7 @@ function processSignals(rawPoints, opts = {}) {
     for (let i = 0; i < points.length; i++) {
         const p = points[i];
         const gNorm = Math.hypot(p.accelX, p.accelY, p.accelZ);
-        if (p.speed < 0.8 && Math.abs(p.accelX) < 0.35 && Math.abs(p.accelY) < 0.35 && gNorm >= 0.85 && gNorm <= 1.15) {
+        if (p.speedKnown && p.imuValid && p.speed < 0.8 && Math.abs(p.accelX) < 0.35 && Math.abs(p.accelY) < 0.35 && gNorm >= 0.85 && gNorm <= 1.15) {
             const gyroStable = (prevStatGx === null) ||
                 (Math.abs(p.gyroX - prevStatGx) < 0.5 && Math.abs(p.gyroY - prevStatGy) < 0.5 && Math.abs(p.gyroZ - prevStatGz) < 0.5);
             prevStatGx = p.gyroX;
@@ -1002,7 +1050,8 @@ function processSignals(rawPoints, opts = {}) {
     let peakAccelG = 0;
     let peakBrakeG = 0;
     let peakTemp = -Infinity;
-    let peakHum = -Infinity;
+    let luxSum = 0;
+    let luxCount = 0;
     let totalDistanceKm = 0;
     let movingDurationSec = 0;
     let elapsedSec = 0;
@@ -1040,14 +1089,18 @@ function processSignals(rawPoints, opts = {}) {
             movingDurationSec += (i === 0 ? 0.20 : dt);
         }
         if (Number.isFinite(p.temp) && p.temp > peakTemp) peakTemp = p.temp;
-        if (Number.isFinite(p.hum) && p.hum > peakHum) peakHum = p.hum;
+        if (Number.isFinite(p.lux)) {
+            luxSum += p.lux;
+            luxCount++;
+        }
 
         p.compensatedGyroX = p.gyroX - biasGyroX;
         p.compensatedGyroY = p.gyroY - biasGyroY;
         p.compensatedGyroZ = p.gyroZ - biasGyroZ;
 
         // Road Grade Tracking across valid non-gap pairs
-        if (i > 0 && !isGap && dt > 0) {
+        const isMeasured = p.speedKnown && p.imuValid && !isBoardMoving(p);
+        if (i > 0 && !isGap && dt > 0 && isMeasured && pPrev.speedKnown && pPrev.imuValid) {
             const vDeltaMs = (p.speed - pPrev.speed) / 3.6;
             const gpsKinematicG = (vDeltaMs / dt) / GRAVITY_MS2;
             const yawRate = Math.abs(p.compensatedGyroZ);
@@ -1063,7 +1116,7 @@ function processSignals(rawPoints, opts = {}) {
         p.roadGradePct = Number(((dynamicPitchBiasY - initialPitchBiasY) * 100.0).toFixed(1));
 
         // Motion-only peak G tracking
-        if (p.speed > 5.0) {
+        if (p.speed > 5.0 && p.imuValid && !isBoardMoving(p)) {
             const latG = Math.abs(p.compensatedLatG);
             const lonG = Math.abs(p.compensatedLonG);
             if (latG > peakLatG) peakLatG = latG;
@@ -1142,7 +1195,7 @@ function processSignals(rawPoints, opts = {}) {
             peakAccelG,
             peakBrakeG,
             peakTemp,
-            peakHum,
+            averageLux: luxCount > 0 ? luxSum / luxCount : NaN,
             totalDistanceKm,
             movingDurationSec,
             totalElapsedSec: elapsedSec
@@ -1150,211 +1203,62 @@ function processSignals(rawPoints, opts = {}) {
     };
 }
 
-/**
- * Detects Kamm Friction Circle violations, vertical bumps, and kinematic yaw slip,
- * clustering within a 1.0 s accumulated window using (points, excessRatio) comparison.
- */
-function detectIncidents(points, limits, opts = {}) {
-    const accelLimit = limits.accelLimit;
-    const brakeLimit = limits.brakeLimit;
-    const latLimit = limits.latLimit;
-    const durationTotalSec = opts.durationTotalSec || (points.length > 0 ? points[points.length - 1].elapsedSec : 0) || (points.length * 0.20);
+/** Rows of a corrected trip where the board moved in the car: they have a place, but no usable forces. */
+const isBoardMoving = p => Number(p.boardMoving) > 0;
 
-    const allIncidents = [];
-    let activeCluster = null;
-    let clusterCooldownSec = 0;
-
-    const firstMs = points.length > 0 ? points[0].timestampMs : NaN;
-
-    const isMoreSevere = (cand, cur) => {
-        if (!cur) return true;
-        if (cand.points !== cur.points) return cand.points > cur.points;
-        return cand.excessRatio > cur.excessRatio;
-    };
-
-    for (let i = 0; i < points.length; i++) {
-        const p = points[i];
-        const dt = p.dt || 0.20;
-
-        // Close open cluster across long telemetry gaps (> 1.0s)
-        if (p.isGap && activeCluster) {
-            allIncidents.push(activeCluster);
-            activeCluster = null;
-            clusterCooldownSec = 0;
-        }
-
-        const speedKmh = p.speed || 0;
-        const latGX = p.compensatedLatG;
-        const lonGY = p.compensatedLonG;
-        const vertGZ = p.accelZ !== undefined ? p.accelZ : 1.0;
-        const pitchRate = p.compensatedGyroY !== undefined ? p.compensatedGyroY : (p.gyroY || 0);
-        const yawRate = Math.abs(p.compensatedGyroZ !== undefined ? p.compensatedGyroZ : (p.gyroZ || 0));
-
-        const currentLonLimit = lonGY < 0 ? brakeLimit : accelLimit;
-        const normLon = Math.abs(lonGY) / currentLonLimit;
-        const normLat = Math.abs(latGX) / latLimit;
-        const kammIndex = Math.hypot(normLon, normLat);
-        p.kammIndex = kammIndex;
-
-        const verticalDeltaG = Math.abs(vertGZ - 1.0);
-        const isHarshBump = (verticalDeltaG > 0.80 && Math.abs(pitchRate) > 18.0 && speedKmh > 35.0);
-
-        let isSlip = false;
-        let slipDelta = 0;
-        if (speedKmh > 25.0) {
-            const speedMs = speedKmh / 3.6;
-            const yawRadS = yawRate * (Math.PI / 180.0);
-            const expectedLatG = (speedMs * yawRadS) / GRAVITY_MS2;
-            slipDelta = Math.abs(Math.abs(latGX) - Math.abs(expectedLatG));
-            if (slipDelta > 0.35) {
-                isSlip = true;
-            }
-        }
-
-        if (speedKmh > 5.0 && (kammIndex > 1.0 || isHarshBump || isSlip)) {
-            clusterCooldownSec = 1.0;
-
-            let elapsedSec = 0;
-            if (Number.isFinite(firstMs) && Number.isFinite(p.timestampMs) && p.timestampMs >= firstMs) {
-                elapsedSec = Math.round((p.timestampMs - firstMs) / 1000);
-            } else if (Number.isFinite(p.elapsedSec) && points[points.length - 1].elapsedSec > 0) {
-                elapsedSec = Math.round(p.elapsedSec);
-            } else {
-                elapsedSec = Math.round(durationTotalSec * (i / Math.max(1, points.length - 1)));
-            }
-
-            const min = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
-            const sec = String(elapsedSec % 60).padStart(2, '0');
-            const timeStr = `+${min}:${sec}`;
-
-            let candidate = null;
-
-            if (kammIndex > 1.0) {
-                if ((normLon < 1.0 && normLat < 1.0) || (normLon > 0.65 && normLat > 0.65)) {
-                    const excess = kammIndex - 1.0;
-                    let pts = 3;
-                    if (excess < 0.15) pts = 2;
-                    else if (excess <= 0.35) pts = 4;
-                    else if (excess > 0.50) pts = 7;
-                    else pts = 6;
-
-                    const isBrakeCombo = lonGY < 0;
-                    const desc = isBrakeCombo ? 'Trail-Braking' : 'Traction-Cornering';
-                    candidate = {
-                        timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                        category: isBrakeCombo ? 'combined_brake' : 'combined_traction',
-                        reason: `Combined Cornering & Longitudinal Load (${desc})`,
-                        intensity: `${Math.abs(latGX).toFixed(2)} G Lat + ${lonGY >= 0 ? '+' : '-'}${Math.abs(lonGY).toFixed(2)} G Lon`,
-                        excessRatio: excess,
-                        points: pts
-                    };
-                } else if (normLon >= normLat) {
-                    if (lonGY < 0) {
-                        const excess = (Math.abs(lonGY) - brakeLimit) / brakeLimit;
-                        let pts = 4;
-                        if (excess < 0.15) pts = 2;
-                        else if (excess <= 0.35) pts = 4;
-                        else if (excess > 0.50) pts = 7;
-                        else pts = 6;
-
-                        candidate = {
-                            timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                            category: 'braking',
-                            reason: 'Harsh Braking Shock',
-                            intensity: `${Math.abs(lonGY).toFixed(2)} G (Decel)`,
-                            excessRatio: excess,
-                            points: pts
-                        };
-                    } else {
-                        const excess = (lonGY - accelLimit) / accelLimit;
-                        let pts = 3;
-                        if (excess < 0.15) pts = 2;
-                        else if (excess <= 0.35) pts = 4;
-                        else if (excess > 0.50) pts = 7;
-                        else pts = 6;
-
-                        candidate = {
-                            timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                            category: 'acceleration',
-                            reason: 'Excessive Traction Acceleration',
-                            intensity: `+${lonGY.toFixed(2)} G (Traction)`,
-                            excessRatio: excess,
-                            points: pts
-                        };
-                    }
-                } else {
-                    const excess = (Math.abs(latGX) - latLimit) / latLimit;
-                    let pts = 4;
-                    if (excess < 0.15) pts = 2;
-                    else if (excess <= 0.35) pts = 4;
-                    else if (excess > 0.50) pts = 7;
-                    else pts = 6;
-
-                    candidate = {
-                        timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                        category: 'lateral',
-                        reason: 'High Lateral Cornering G',
-                        intensity: `${Math.abs(latGX).toFixed(2)} G (Lateral)`,
-                        excessRatio: excess,
-                        points: pts
-                    };
-                }
-            } else if (isHarshBump) {
-                const excess = (verticalDeltaG - 0.80) / 0.80;
-                const pts = verticalDeltaG > 1.20 ? 3 : 2;
-                candidate = {
-                    timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                    category: 'bump',
-                    reason: 'Harsh Speed Bump / Curb Impact',
-                    intensity: `${verticalDeltaG.toFixed(2)} G (Vertical Shock)`,
-                    excessRatio: excess,
-                    points: pts
-                };
-            } else if (isSlip) {
-                const excess = (slipDelta - 0.35) / 0.35;
-                const pts = slipDelta > 0.50 ? 5 : 3;
-                candidate = {
-                    timeStr, timestamp: p.timestamp, lat: p.lat, lon: p.lon,
-                    category: 'slip',
-                    reason: 'Kinematic Slip (Oversteer / Understeer)',
-                    intensity: `${yawRate.toFixed(1)} °/s (Yaw Rate)`,
-                    excessRatio: excess,
-                    points: pts
-                };
-            }
-
-            if (candidate && isMoreSevere(candidate, activeCluster)) {
-                activeCluster = candidate;
-            }
-        } else if (activeCluster) {
-            clusterCooldownSec -= dt;
-            if (clusterCooldownSec <= 0) {
-                allIncidents.push(activeCluster);
-                activeCluster = null;
-                clusterCooldownSec = 0;
-            }
-        }
-    }
-
-    if (activeCluster) {
-        allIncidents.push(activeCluster);
-    }
-
-    // Consistent descending sort by points then excessRatio
-    allIncidents.sort((a, b) => {
-        if (b.points !== a.points) return b.points - a.points;
-        return b.excessRatio - a.excessRatio;
-    });
-
-    return allIncidents;
+function formatMinSec(sec) {
+    const total = Math.round(sec);
+    return total >= 60 ? `${Math.floor(total / 60)} min ${String(total % 60).padStart(2, '0')} s` : `${total} s`;
 }
+
+/**
+ * Describes a trip that is scored without the rows where the board moved. To the calculations those
+ * rows look like missing recording, so the real gaps are counted here.
+ */
+function describeBoardMovement(points) {
+    let movingSec = 0;
+    let missingSec = 0;
+    for (let i = 1; i < points.length; i++) {
+        const sec = (points[i].timestampMs - points[i - 1].timestampMs) / 1000;
+        if (!(sec > 0)) continue;
+        if (sec > 1.0) missingSec += sec;
+        else if (isBoardMoving(points[i])) movingSec += sec;
+    }
+    return [
+        `Not scored: ${formatMinSec(movingSec)} in which the board was not fixed. The distance and the map include them.`,
+        ...(missingSec > 0 ? [`${formatMinSec(missingSec)} of recording are missing.`] : [])
+    ];
+}
+
+/** Share of the friction ellipse in use, for the CSV and the G-G diagram. */
+function annotateKammIndex(points, limits) {
+    for (const p of points) {
+        const lonLimit = p.compensatedLonG < 0 ? limits.brakeLimit : limits.accelLimit;
+        p.kammIndex = Math.hypot(p.compensatedLonG / lonLimit, p.compensatedLatG / limits.latLimit);
+    }
+}
+
+/** Header, database column and decimals of what newer firmware adds. */
+const OPTIONAL_CSV_COLUMNS = [
+    ['lux', 'lux', 1],
+    ['az_min_g', 'azMin', 3],
+    ['az_max_g', 'azMax', 3],
+    ['gyro_x_peak_dps', 'gxPk', 2],
+    ['gyro_y_peak_dps', 'gyPk', 2],
+    ['imu_samples', 'imuN', 0],
+    ['gps_fix_age_ms', 'gpsAge', 0],
+    ['nmea_checksum_errors', 'csErr', 0],
+    ['gps_estimated', 'gpsEst', 0],
+    ['board_moving', 'boardMoving', 0]
+];
 
 /**
  * Builds simulator-friendly RFC 4180 CSV content containing all samples, vehicle specs,
  * vehicle curb weight + pilot weight + passenger weight, gross mass, kinematics and Kamm bounds.
- * Excludes temperature, humidity, and incident_reason per simulator ingestion requirements.
+ * An unknown speed and the values of a silent motion sensor are left empty, never 0. Newer columns
+ * come after the 33 fixed ones, and only when the trip has values for them.
  */
-function buildTripCsvContent({ sessionId, session, points, kammLimits }) {
+function buildTripCsvContent({ sessionId, session, points, kammLimits, catalogId }) {
     const diag = kammLimits.diagnostics;
     const headers = [
         'sample_index',
@@ -1391,6 +1295,9 @@ function buildTripCsvContent({ sessionId, session, points, kammLimits }) {
         'limit_accel_g',
         'limit_brake_g'
     ];
+    const extras = OPTIONAL_CSV_COLUMNS.filter(([, key]) => points.some(p => Number.isFinite(toNumberOrNaN(p[key]))));
+    if (catalogId) headers.push('catalog_id');
+    headers.push(...extras.map(([name]) => name));
 
     const pilotW = diag.pilotWeightKg !== null ? diag.pilotWeightKg : '';
     const passengerW = diag.passengerWeightKg !== null ? diag.passengerWeightKg : '';
@@ -1415,6 +1322,7 @@ function buildTripCsvContent({ sessionId, session, points, kammLimits }) {
         const p = points[i];
         const tsMs = Number.isFinite(p.timestampMs) ? Math.round(p.timestampMs) : '';
         const speedMs = p.speed / 3.6;
+        const imu = (value, digits) => (p.imuValid ? value.toFixed(digits) : '');
         const row = [
             i,
             escapeCsvField(p.timestamp || ''),
@@ -1423,21 +1331,26 @@ function buildTripCsvContent({ sessionId, session, points, kammLimits }) {
             (p.dt || 0.20).toFixed(3),
             p.lat !== null ? p.lat.toFixed(7) : '',
             p.lon !== null ? p.lon.toFixed(7) : '',
-            p.speed.toFixed(2),
-            speedMs.toFixed(3),
+            p.speedKnown ? p.speed.toFixed(2) : '',
+            p.speedKnown ? speedMs.toFixed(3) : '',
             (p.distCumKm || 0).toFixed(5),
             p.headingDeg !== null && p.headingDeg !== undefined ? p.headingDeg.toFixed(2) : '',
-            p.accelX.toFixed(4),
-            p.accelY.toFixed(4),
-            p.accelZ.toFixed(4),
-            (p.compensatedLatG || 0).toFixed(4),
-            (p.compensatedLonG || 0).toFixed(4),
-            (p.compensatedGyroX !== undefined ? p.compensatedGyroX : p.gyroX).toFixed(2),
-            (p.compensatedGyroY !== undefined ? p.compensatedGyroY : p.gyroY).toFixed(2),
-            (p.compensatedGyroZ !== undefined ? p.compensatedGyroZ : p.gyroZ).toFixed(2),
+            imu(p.accelX, 4),
+            imu(p.accelY, 4),
+            imu(p.accelZ, 4),
+            imu(p.compensatedLatG || 0, 4),
+            imu(p.compensatedLonG || 0, 4),
+            imu(p.compensatedGyroX !== undefined ? p.compensatedGyroX : p.gyroX, 2),
+            imu(p.compensatedGyroY !== undefined ? p.compensatedGyroY : p.gyroY, 2),
+            imu(p.compensatedGyroZ !== undefined ? p.compensatedGyroZ : p.gyroZ, 2),
             p.roadGradePct !== undefined ? p.roadGradePct.toFixed(1) : '0.0',
-            (p.kammIndex || 0).toFixed(4),
-            ...staticCols
+            imu(p.kammIndex || 0, 4),
+            ...staticCols,
+            ...(catalogId ? [catalogId] : []),
+            ...extras.map(([, key, digits]) => {
+                const value = toNumberOrNaN(p[key]);
+                return Number.isFinite(value) ? value.toFixed(digits) : '';
+            })
         ];
         rows.push(row.join(','));
     }
@@ -1471,28 +1384,14 @@ async function generateDebriefReport(sessionId) {
         const driverRow = db.prepare('SELECT * FROM drivers WHERE name = ?').get(session.driver) || {};
         const driverEmail = (driverRow.email || '').trim();
 
-        let vehicleRow = db.prepare('SELECT * FROM vehicles WHERE name = ?').get(session.vehicle);
-        if (!vehicleRow && session.vehicle) {
-            const tokens = session.vehicle.trim().split(/\s+/).filter(Boolean);
-            if (tokens.length > 0) {
-                console.warn(`[DEBRIEF] Exact vehicle match failed for "${session.vehicle}"; falling back to deterministic LIKE lookup.`);
-                const likeClause = tokens.map(() => 'name LIKE ?').join(' AND ');
-                const likeParams = tokens.map(t => `%${t}%`);
-                vehicleRow = db.prepare(`SELECT * FROM vehicles WHERE ${likeClause} ORDER BY LENGTH(name) ASC LIMIT 1`).get(...likeParams);
-            }
-        }
-        vehicleRow = vehicleRow || {};
-        let catalog = {};
-        if (vehicleRow.catalog_id) {
-            catalog = db.prepare('SELECT * FROM car_catalog WHERE id = ?').get(vehicleRow.catalog_id) || {};
-        }
+        const { vehicleRow, catalog } = loadVehicle(db, session.vehicle);
 
         const rawPoints = db.prepare('SELECT * FROM telemetry_points WHERE session_id = ? ORDER BY id ASC').all(sessionId);
         console.log(`[DEBRIEF] Loaded ${rawPoints.length} telemetry points.`);
 
         // Compute dynamic vehicle specs & Kamm bounds first (needed for maxPlausibleKmh & incident engine)
         const specs = resolveVehicleSpecs(vehicleRow, catalog, session);
-        const kammLimits = computeDynamicKammLimits(session, vehicleRow, catalog);
+        const kammLimits = resolveKammLimits(session, vehicleRow, catalog);
         const { accelLimit, brakeLimit, latLimit } = kammLimits;
         const maxPlausibleKmh = Math.max(260, specs.physics.topSpeedKmh * 1.15);
 
@@ -1506,9 +1405,9 @@ async function generateDebriefReport(sessionId) {
             peakAccelG,
             peakBrakeG,
             peakTemp,
-            peakHum,
-            totalDistanceKm,
-            movingDurationSec,
+            averageLux,
+            totalDistanceKm: signalDistanceKm,
+            movingDurationSec: signalMovingSec,
             totalElapsedSec
         } = processed.metrics;
 
@@ -1524,77 +1423,60 @@ async function generateDebriefReport(sessionId) {
         const durationSecs = totalDurationSec % 60;
         const durationFormatted = `${durationMins}m ${durationSecs}s`;
 
-        // Incident detection & clustering
-        const allIncidents = detectIncidents(points, kammLimits, { durationTotalSec: totalDurationSec });
+        annotateKammIndex(points, kammLimits);
 
-        // Data sufficiency check: >= 1500 samples (5 min) AND >= 120 s (2 min) moving time
-        const isInsufficientData = points.length < 1500 || movingDurationSec < 120;
-
-        // Always export the simulator-ready CSV at trip completion (regardless of duration sufficiency)
+        // Always export the simulator-ready CSV at trip completion (before scoring, so that nothing after it can cost the data)
         const csvPath = path.join(csvDir, `session_${sessionId}_telemetry.csv`);
-        const csvContent = buildTripCsvContent({ sessionId, session, points, kammLimits });
+        const csvContent = buildTripCsvContent({ sessionId, session, points, kammLimits, catalogId: catalog.id });
         fs.writeFileSync(csvPath, csvContent, 'utf8');
         console.log(`[DEBRIEF] Simulator CSV exported to: ${csvPath}`);
 
-        // Hybrid Distance-Duration Normalization
-        const movingMinutes = movingDurationSec / 60.0;
-        const equivalentUrbanKm = movingMinutes / 2.5;
-        const effectiveDistanceKm = Math.max(2.0, 0.70 * totalDistanceKm + 0.30 * equivalentUrbanKm);
+        // Rows where the board moved stay in the CSV, the distance and the map, but not in the score
+        const steadyPoints = points.filter(p => !isBoardMoving(p));
+        const hasBoardMovement = steadyPoints.length < points.length;
+        const scoredCsv = hasBoardMovement
+            ? buildTripCsvContent({ sessionId, session, points: steadyPoints, kammLimits, catalogId: catalog.id })
+            : csvContent;
+        const scored = scoreTrip(scoredCsv, catalog, steadyPoints.length);
+        const hasScore = scored.score !== null;
+        // Travelled: short recording gaps are bridged between their GPS points. The score only uses recorded road.
+        const totalDistanceKm = signalDistanceKm;
+        const scoredDistanceKm = scored.distanceKm ?? signalDistanceKm;
+        console.log(`[DEBRIEF] ${hasScore ? `Score ${scored.score} (${scored.scoringVersion})` : `No score: ${scored.noScoreReason}`}`);
 
-        const totalDeductions = isInsufficientData ? 0 : allIncidents.reduce((acc, cur) => acc + cur.points, 0);
+        // Hybrid Distance-Duration Normalization
+        const equivalentUrbanKm = (scored.movingSec ?? signalMovingSec) / 60.0 / 2.5;
+        const effectiveDistanceKm = Math.max(2.0, 0.70 * scoredDistanceKm + 0.30 * equivalentUrbanKm);
+        const allIncidents = scored.incidents;
+        const totalDeductions = hasScore ? allIncidents.reduce((acc, cur) => acc + cur.points, 0) : 0;
         const deductionsPer10Km = (totalDeductions / effectiveDistanceKm) * 10.0;
 
-        const skillPillars = isInsufficientData
-            ? [
-                { name: 'CORNERING STABILITY', desc: 'Apex load & lateral G envelope', score: 0, grade: 'N/A', color: '#64748b' },
-                { name: 'BRAKING DISCIPLINE', desc: 'Deceleration linearity & lockup avoidance', score: 0, grade: 'N/A', color: '#64748b' },
-                { name: 'TRACTION CONTROL', desc: 'Yaw alignment & combined grip saturation', score: 0, grade: 'N/A', color: '#64748b' },
-                { name: 'CHASSIS CARE', desc: 'Vertical shock & curb dampening', score: 0, grade: 'N/A', color: '#64748b' },
-                { name: 'POWERTRAIN SYMPATHY', desc: 'Drivetrain smoothness & progressive torque', score: 0, grade: 'N/A', color: '#64748b' }
-            ]
-            : computeDrivingSkillPillars(points, allIncidents, effectiveDistanceKm);
+        const PILLARS_WITHOUT_SCORE = [
+            ['CORNERING STABILITY', 'Apex load & lateral G envelope'],
+            ['BRAKING DISCIPLINE', 'Deceleration linearity & lockup avoidance'],
+            ['TRACTION CONTROL', 'Yaw alignment & combined grip saturation'],
+            ['CHASSIS CARE', 'Vertical shock & curb dampening'],
+            ['POWERTRAIN SYMPATHY', 'Drivetrain smoothness & progressive torque']
+        ].map(([name, desc]) => ({ name, desc, score: 0, grade: 'N/A', color: '#64748b' }));
+        const skillPillars = hasScore ? scored.pillars : PILLARS_WITHOUT_SCORE;
 
-        const finalScore = isInsufficientData
-            ? 0
-            : Math.min(100, Math.round(skillPillars.reduce((acc, p) => acc + p.score, 0) / 5.0));
-
-        let tierLabel = 'EXCELLENT';
-        let tierColor = '#10b981';
-        let grade = 'A+';
-
-        if (isInsufficientData) {
-            tierLabel = 'INSUFFICIENT DATA';
-            tierColor = '#64748b';
-            grade = 'N/A';
-        } else if (finalScore >= 93) {
-            tierLabel = 'EXCELLENT / PRO';
-            tierColor = '#10b981';
-            grade = 'A+';
-        } else if (finalScore >= 84) {
-            tierLabel = 'VERY GOOD / ADVANCED';
-            tierColor = '#38bdf8';
-            grade = 'A';
-        } else if (finalScore >= 70) {
-            tierLabel = 'GOOD / SAFE';
-            tierColor = '#fbbf24';
-            grade = 'B';
-        } else if (finalScore >= 50) {
-            tierLabel = 'AVERAGE / CAUTION';
-            tierColor = '#f97316';
-            grade = 'C';
-        } else {
-            tierLabel = 'AGGRESSIVE / HIGH RISK';
-            tierColor = '#ef4444';
-            grade = 'D';
-        }
+        const finalScore = scored.score;
+        const grade = scored.grade;
+        const tierLabel = hasScore ? scored.tierLabel : 'NO SCORE';
+        const tierColor = { 'A+': '#10b981', A: '#38bdf8', B: '#fbbf24', C: '#f97316', D: '#ef4444' }[grade] || '#64748b';
+        const scoreRange = scored.margin ? `${scored.margin.score.low} to ${scored.margin.score.high}` : '';
 
         // Skip reverse-geocoding & extended audit pages when session data is insufficient
-        const validIncidents = isInsufficientData ? [] : allIncidents;
-        if (!isInsufficientData && validIncidents.length > 0) {
+        const validIncidents = hasScore ? allIncidents : [];
+        if (validIncidents.length > 0) {
             console.log(`[DEBRIEF] Geocoding ${validIncidents.length} incident locations...`);
+            const geocodeUntil = Date.now() + GEOCODE_BUDGET_MS;
             for (const inc of validIncidents) {
                 if (inc.lat && inc.lon) {
-                    inc.placeName = await reverseGeocode(inc.lat, inc.lon);
+                    // The most severe come first, so the coordinates end up at the end of the log
+                    inc.placeName = Date.now() < geocodeUntil
+                        ? await reverseGeocode(inc.lat, inc.lon)
+                        : formatCoordinateFallback(inc.lat, inc.lon);
                 } else {
                     inc.placeName = 'Location coordinates N/A';
                 }
@@ -1627,11 +1509,11 @@ async function generateDebriefReport(sessionId) {
         }
 
         let page2RowsHtml = '';
-        if (isInsufficientData) {
+        if (!hasScore) {
             page2RowsHtml = `
             <tr>
                 <td colspan="5" style="text-align: center; padding: 22px; color: #94a3b8; font-weight: 700; letter-spacing: 0.5px;">
-                    INSUFFICIENT DATA FOR FLIGHT RECORDER AUDIT (&lt; 1500 SAMPLES / 5 MIN &amp; 2 MIN MOVING REQUIRED)
+                    NO FLIGHT RECORDER AUDIT: ${escapeHtml(scored.noScoreReason.toUpperCase())}
                 </td>
             </tr>`;
         } else if (displayedIncidents.length === 0) {
@@ -1703,7 +1585,7 @@ async function generateDebriefReport(sessionId) {
         }
 
         const limits = { accelLimit, brakeLimit, latLimit, diagnostics: kammLimits.diagnostics };
-        const ggDiagramSvg = generateGGDiagramSvg(points, limits);
+        const ggDiagramSvg = generateGGDiagramSvg(steadyPoints, limits);
         const peaks = { peakLatG, peakAccelG, peakBrakeG };
         const ggFooterHtml = renderGGCardFooterHtml(peaks, limits);
 
@@ -1719,7 +1601,7 @@ async function generateDebriefReport(sessionId) {
                     <div class="skill-bar-fill" style="width: ${p.score}%; background: ${p.color};"></div>
                 </div>
                 <div class="skill-badge" style="color: ${p.color}; border-color: ${p.color};">
-                    ${isInsufficientData ? '&mdash; &bull; N/A' : `${p.score}% &bull; ${escapeHtml(p.grade)}`}
+                    ${hasScore ? `${p.score}% &bull; ${escapeHtml(p.grade)}` : '&mdash; &bull; N/A'}
                 </div>
             </div>`;
         });
@@ -1741,13 +1623,19 @@ async function generateDebriefReport(sessionId) {
             else tempColor = '#f43f5e';
         }
 
-        const hasValidHum = Number.isFinite(peakHum) && peakHum > 0;
-        let humColor = '#94a3b8';
-        if (hasValidHum) {
-            if (peakHum >= 35.0 && peakHum <= 65.0) humColor = '#10b981';
-            else if ((peakHum >= 25.0 && peakHum < 35.0) || (peakHum > 65.0 && peakHum <= 75.0)) humColor = '#fbbf24';
-            else humColor = '#f43f5e';
-        }
+        const luxText = Number.isFinite(averageLux) ? averageLux.toFixed(averageLux < 100 ? 1 : 0) : '--';
+
+        const estimatedGpsSec = Math.round(points.filter(p => Number(p.gpsEst) > 0).length * 0.2);
+        const qualityLines = [
+            ...(scored.margin ? scored.margin.text : []),
+            ...(hasScore ? [] : [`No score: ${scored.noScoreReason}.`]),
+            ...scored.quality.reasons.filter(reason => !reason.startsWith('No score')
+                && !(hasBoardMovement && /recording/.test(reason))),
+            ...(hasBoardMovement ? describeBoardMovement(points) : []),
+            ...(estimatedGpsSec > 0 ? [`Position and speed estimated for ${estimatedGpsSec} s without GPS.`] : [])
+        ];
+        const QUALITY_LABELS = { good: ['GOOD', '#10b981'], reservations: ['USABLE WITH RESERVATIONS', '#fbbf24'] };
+        const [qualityLabel, qualityColor] = QUALITY_LABELS[scored.quality.level] || ['NOT ENOUGH FOR A SCORE', '#f43f5e'];
 
         const htmlContent = `<!DOCTYPE html>
 <html lang="en">
@@ -2074,25 +1962,25 @@ async function generateDebriefReport(sessionId) {
                     <div class="kpi-val" style="color: ${tempColor};">${hasValidTemp ? peakTemp.toFixed(1) : '--'}<span class="kpi-unit">°C</span></div>
                 </div>
                 <div class="kpi-box">
-                    <div class="kpi-label">CABIN HUMIDITY</div>
-                    <div class="kpi-val" style="color: ${humColor};">${hasValidHum ? peakHum.toFixed(1) : '--'}<span class="kpi-unit">% RH</span></div>
+                    <div class="kpi-label">CABIN LUMINOSITY AVG</div>
+                    <div class="kpi-val" style="color: ${luxText === '--' ? '#94a3b8' : '#f8fafc'};">${luxText}<span class="kpi-unit">LUX</span></div>
                 </div>
             </div>
 
             <div class="score-banner">
                 <div style="display: flex; align-items: center;">
-                    <div class="score-badge-circle" style="background: ${isInsufficientData ? 'rgba(100,116,139,0.15)' : (tierColor + '20')}; border-color: ${tierColor}; color: ${tierColor};">
+                    <div class="score-badge-circle" style="background: ${hasScore ? (tierColor + '20') : 'rgba(100,116,139,0.15)'}; border-color: ${tierColor}; color: ${tierColor};">
                         ${escapeHtml(grade)}
                     </div>
                     <div>
-                        <div style="font-size: 10px; color: #94a3b8; font-weight: 700; letter-spacing: 1px;">DRIVER EFFICIENCY RATING</div>
+                        <div style="font-size: 10px; color: #94a3b8; font-weight: 700; letter-spacing: 1px;">DRIVER SCORE${hasScore ? ` &bull; ${scored.scoringVersion} PROVISIONAL` : ''}</div>
                         <div style="font-family: 'Orbitron', 'Segoe UI', sans-serif; font-size: 20px; font-weight: 900; color: ${tierColor};">
-                            ${isInsufficientData ? 'INSUFFICIENT DATA' : `${finalScore} / 100 &bull; ${escapeHtml(tierLabel)}`}
+                            ${hasScore ? `${finalScore} / 100 &bull; ${escapeHtml(tierLabel)}` : 'NO SCORE'}
                         </div>
                         <div style="font-size: 10px; color: #64748b; margin-top: 2px;">
-                            ${isInsufficientData
-                                ? 'Trip requires at least 1500 samples (5 min) and 2 min moving telemetry to calibrate driver rating.'
-                                : (finalScore >= 84
+                            ${!hasScore
+                                ? `The data does not support a score: ${escapeHtml(scored.noScoreReason)}.`
+                                : (scoreRange ? `${scoreRange} with the expected measurement errors. ` : '') + (finalScore >= 84 && validIncidents.length === 0
                                     ? 'Excellent vehicle control and chassis balance. Weight transfer maintained within Kamm friction ellipse with optimal mechanical sympathy.'
                                     : 'Dynamic infractions recorded. Recommended smoother trail braking and gradual throttle application to preserve tire adhesion.')}
                         </div>
@@ -2100,11 +1988,11 @@ async function generateDebriefReport(sessionId) {
                 </div>
                 <div style="text-align: right; border-left: 1px solid #334155; padding-left: 20px; min-width: 140px;">
                     <div style="font-size: 10px; color: #94a3b8; font-weight: 700;">TOTAL DEDUCTIONS</div>
-                    <div style="font-family: 'Orbitron', 'Segoe UI', sans-serif; font-size: ${isInsufficientData ? '18px' : '22px'}; font-weight: 800; color: ${isInsufficientData ? '#94a3b8' : (validIncidents.length > 0 ? '#f43f5e' : '#10b981')};">
-                        ${isInsufficientData ? 'N/A' : `-${totalDeductions} pts`}
+                    <div style="font-family: 'Orbitron', 'Segoe UI', sans-serif; font-size: ${hasScore ? '22px' : '18px'}; font-weight: 800; color: ${!hasScore ? '#94a3b8' : (validIncidents.length > 0 ? '#f43f5e' : '#10b981')};">
+                        ${!hasScore ? 'N/A' : `${totalDeductions > 0 ? '-' : ''}${totalDeductions} pts`}
                     </div>
                     <div style="font-size: 9.5px; color: #64748b;">
-                        ${isInsufficientData ? `< 1500 SAMPLES (${points.length})` : `${validIncidents.length} EVENTS (${deductionsPer10Km.toFixed(1)} PTS/10KM)`}
+                        ${hasScore ? `${validIncidents.length} EVENTS (${deductionsPer10Km.toFixed(1)} PTS/10KM)` : 'NO SCORE'}
                     </div>
                 </div>
             </div>
@@ -2130,10 +2018,18 @@ async function generateDebriefReport(sessionId) {
                         ${skillPillarsHtml}
                     </div>
                     <div class="analysis-sub" style="margin-top: 6px;">
-                        <span>SESSION AVERAGE: ${isInsufficientData ? 'N/A' : `${finalScore}%`}</span>
-                        <span style="color: ${isInsufficientData ? '#94a3b8' : tierColor}; font-weight: 700;">${isInsufficientData ? 'INSUFFICIENT DATA' : escapeHtml(tierLabel)}</span>
+                        <span>SESSION AVERAGE: ${hasScore ? `${finalScore}%` : 'N/A'}</span>
+                        <span style="color: ${hasScore ? tierColor : '#94a3b8'}; font-weight: 700;">${escapeHtml(tierLabel)}</span>
                     </div>
                 </div>
+            </div>
+
+            <div class="info-card" style="margin-top: 12px;">
+                <div class="analysis-title">
+                    <span>MARGIN OF ERROR &amp; DATA QUALITY</span>
+                    <span class="analysis-tag" style="color: ${qualityColor};">${qualityLabel}</span>
+                </div>
+                ${qualityLines.map(line => `<div style="font-size: 10px; color: #cbd5e1; margin-top: 4px;">${escapeHtml(line)}</div>`).join('')}
             </div>
         </div>
 
@@ -2159,8 +2055,8 @@ async function generateDebriefReport(sessionId) {
                     BLACK BOX INCIDENT LOG (SCORE DEDUCTION MOMENTS)
                 </div>
                 <div style="font-size: 9.5px; color: #64748b;">
-                    ${isInsufficientData
-                        ? `* Minimum 5 min &amp; 2 min moving required (${points.length} / 1500 samples recorded)`
+                    ${!hasScore
+                        ? '* No score, so no deductions'
                         : (validIncidents.length > 8 ? `* Showing Top 8 most severe events (${validIncidents.length} total recorded) &bull; See extended log on Page 3+` : `* ${validIncidents.length} distinct events logged`)}
                 </div>
             </div>
@@ -2218,10 +2114,13 @@ async function generateDebriefReport(sessionId) {
                 csvPath,
                 driverEmail,
                 driverName: session.driver,
-                score: isInsufficientData ? 'N/A' : finalScore,
+                score: hasScore ? finalScore : 'N/A',
+                scoreRange,
+                scoringVersion: scored.scoringVersion || '',
+                noScoreReason: scored.noScoreReason,
                 tier: tierLabel,
                 grade,
-                isInsufficientData,
+                isInsufficientData: !hasScore,
                 incidentsCount: validIncidents.length,
                 totalDistanceKm: totalDistanceKm.toFixed(2),
                 totalPages,
@@ -2349,8 +2248,17 @@ function renderPdfWithEdge(edgePath, htmlPath, pdfPath, printStartMs, timeoutMs 
     });
 }
 
-if (require.main === module) {
-    const sessionId = process.argv[2] || 'TRIP_20261028_153133';
+if (require.main === module && process.argv[2] === '--limits') {
+    try {
+        const request = JSON.parse(Buffer.from(process.argv[3] || '', 'base64').toString('utf8'));
+        console.log('--- RESULT JSON ---');
+        console.log(JSON.stringify(limitsForDashboard(request)));
+    } catch (err) {
+        console.error('[DEBRIEF ERROR]:', err);
+        process.exitCode = 1;
+    }
+} else if (require.main === module) {
+    const sessionId = process.argv[2];
     generateDebriefReport(sessionId)
         .then(res => {
             console.log('\n--- RESULT JSON ---');
@@ -2365,7 +2273,6 @@ if (require.main === module) {
 
 module.exports = {
     ALGORITHM_VERSION,
-    PILLAR_CATEGORY_MAP,
     escapeHtml,
     escapeCsvField,
     parseTimestampMs,
@@ -2373,9 +2280,11 @@ module.exports = {
     calculateTireRadius,
     resolveVehicleSpecs,
     computeDynamicKammLimits,
+    resolveKammLimits,
+    limitsForDashboard,
     processSignals,
-    detectIncidents,
-    computeDrivingSkillPillars,
+    annotateKammIndex,
+    scoreTrip,
     haversineKm,
     generateGGDiagramSvg,
     renderGGCardFooterHtml,

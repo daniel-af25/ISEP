@@ -95,6 +95,13 @@ Organizado em **8 grupos de fluxos**: inicialização da BD, tema *Cyber Cockpit
 </p>
 
 <p align="center">
+  <a href="./docs/demo_dashboard.mp4">
+    <img src="./docs/demo_dashboard.gif" alt="Gravação em tempo real do painel Node-RED no telemóvel" width="320" />
+  </a><br />
+  <sub>Gravação real no telemóvel em autoestrada (~111 km/h, ~1550 lux, ondas G-Force e mapa em nó rodoviário) — <a href="./docs/demo_dashboard.mp4">abrir vídeo MP4 (30 fps)</a></sub>
+</p>
+
+<p align="center">
   <img src="./docs/dashboard_catalog.png" alt="Catálogo de Veículos no Dashboard" width="680" />
 </p>
 
@@ -173,6 +180,8 @@ Automotive_Telemetry_LABSIS/
 │   ├── db_schema.png
 │   ├── debrief_page1.jpg
 │   ├── debrief_page2.jpg
+│   ├── demo_dashboard.gif
+│   ├── demo_dashboard.mp4
 │   ├── demo_irl.gif
 │   ├── demo_irl.mp4
 │   ├── diagrama_blocos.png
